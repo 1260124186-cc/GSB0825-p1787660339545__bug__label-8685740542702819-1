@@ -948,6 +948,13 @@ body::before {
   border-left: 3px solid #ef4444;
 }
 
+/* 已被忽略/移除的候选行（如：新增行被移除）：置灰提示 */
+.diff-line-ignored {
+  background-color: rgba(148, 163, 184, 0.12) !important;
+  border-left: 3px solid #94a3b8;
+  opacity: 0.7;
+}
+
 .diff-glyph-added::before {
   content: '+';
   color: #10b981;
