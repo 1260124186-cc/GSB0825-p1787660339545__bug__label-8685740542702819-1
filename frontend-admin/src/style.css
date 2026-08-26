@@ -948,6 +948,11 @@ body::before {
   border-left: 3px solid #ef4444;
 }
 
+.diff-line-kept {
+  background-color: rgba(59, 130, 246, 0.08) !important;
+  border-left: 3px solid #3b82f6;
+}
+
 .diff-glyph-added::before {
   content: '+';
   color: #10b981;
@@ -962,6 +967,17 @@ body::before {
 .diff-glyph-deleted::before {
   content: '-';
   color: #ef4444;
+  font-weight: bold;
+  font-size: 14px;
+  cursor: pointer;
+  display: inline-block;
+  width: 20px;
+  text-align: center;
+}
+
+.diff-glyph-kept::before {
+  content: '✓';
+  color: #3b82f6;
   font-weight: bold;
   font-size: 14px;
   cursor: pointer;
