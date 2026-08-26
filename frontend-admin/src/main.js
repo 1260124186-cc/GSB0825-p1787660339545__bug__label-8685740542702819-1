@@ -4,6 +4,13 @@ import jsonWorker from 'monaco-editor/esm/vs/language/json/json.worker?worker';
 import cssWorker from 'monaco-editor/esm/vs/language/css/css.worker?worker';
 import htmlWorker from 'monaco-editor/esm/vs/language/html/html.worker?worker';
 import tsWorker from 'monaco-editor/esm/vs/language/typescript/ts.worker?worker';
+import {
+  computeDiff,
+  hasChanges,
+  groupHunks,
+  buildMergedLines,
+  planToText
+} from './diff.js';
 
 // --- Monaco Worker Environment Setup ---
 self.MonacoEnvironment = {
@@ -89,73 +96,30 @@ async function login(user, password) {
   return verifyUser(user, hash);
 }`;
 
-// --- Diff Algorithm ---
-function computeDiff(original, modified) {
-  const originalLines = original.split('\n');
-  const modifiedLines = modified.split('\n');
-  const diff = [];
-
-  // 简单的 LCS (Longest Common Subsequence) 算法
-  const m = originalLines.length;
-  const n = modifiedLines.length;
-  const dp = Array(m + 1).fill(null).map(() => Array(n + 1).fill(0));
-
-  // 计算 LCS
-  for (let i = 1; i <= m; i++) {
-    for (let j = 1; j <= n; j++) {
-      if (originalLines[i - 1] === modifiedLines[j - 1]) {
-        dp[i][j] = dp[i - 1][j - 1] + 1;
-      } else {
-        dp[i][j] = Math.max(dp[i - 1][j], dp[i][j - 1]);
-      }
-    }
-  }
-
-  // 回溯构建差异
-  let i = m, j = n;
-  const result = [];
-
-  while (i > 0 || j > 0) {
-    if (i > 0 && j > 0 && originalLines[i - 1] === modifiedLines[j - 1]) {
-      result.unshift({
-        type: 'unchanged',
-        originalLine: i - 1,
-        modifiedLine: j - 1,
-        content: originalLines[i - 1]
-      });
-      i--;
-      j--;
-    } else if (j > 0 && (i === 0 || dp[i][j - 1] >= dp[i - 1][j])) {
-      result.unshift({
-        type: 'added',
-        originalLine: i > 0 ? i - 1 : null,
-        modifiedLine: j - 1,
-        content: modifiedLines[j - 1]
-      });
-      j--;
-    } else if (i > 0) {
-      result.unshift({
-        type: 'deleted',
-        originalLine: i - 1,
-        modifiedLine: j > 0 ? j - 1 : null,
-        content: originalLines[i - 1]
-      });
-      i--;
-    }
-  }
-
-  return result;
-}
-
 // --- App Logic ---
-class DiffApp {
+export class DiffApp {
   constructor() {
     this.originalEditor = null;
     this.modifiedEditor = null;
     this.mergeResultEditor = null;
     this.mergeResultCardEditor = null; // 单独卡片页面的编辑器
     this.diffResult = []; // 存储差异结果
-    this.lineChoices = {}; // 存储每行的选择：'original' | 'modified' | 'both'
+    this.hunkBlocks = []; // 差异块（hunk）列表，新增/删除行按块归组
+    this.hunkStates = new Map(); // 每个差异块的选择：'modified' | 'original'
+    this.mergedPlan = []; // 合并结果行计划，与合并编辑器物理行 1:1 对应
+    this.initialized = false; // 防止重复初始化编辑器
+    this._glyphMarginClickBound = false; // glyph margin 点击事件只绑定一次
+    this._diffDecorations = []; // 当前差异装饰器
+    this._recomputeTimer = null; // 源码变更后重新计算差异的防抖定时器
+    this._refreshDecorTimer = null; // 手动编辑后刷新装饰的防抖定时器
+    this._destroyed = false; // 实例是否已销毁；销毁为终态，异步初始化不得再创建编辑器
+    this._initToken = 0; // 初始化代号：每次 init 递增、destroy 作废，用于取消过期的异步初始化
+    this._initWaitTimer = null; // 初始化等待定时器（模拟资源加载），销毁时清除以取消等待
+    this._abort = new AbortController(); // 页面事件统一用其 signal 绑定；destroy 时 abort 一次性全部解绑，切页/HMR 后旧监听不残留、不叠加
+    this._resetTimer = null; // 「恢复」按钮的延迟任务
+    this._mergeTimer = null; // 「确认合并」按钮的延迟任务
+    this._hideLoadingTimer = null; // 加载遮罩移除延时
+    this._menuBindTimer = null; // 行操作菜单「点击外部关闭」的绑定延时
     this.originalContainer = document.getElementById('original-editor-container');
     this.modifiedContainer = document.getElementById('modified-editor-container');
     this.mergeResultContainer = document.getElementById('merge-result-container');
@@ -169,7 +133,6 @@ class DiffApp {
     this.wordWrapLabel = this.wordWrapCheck ? this.wordWrapCheck.closest('.checkbox-label') : null;
     this.mergeBtn = document.getElementById('merge-btn');
     this.loadingOverlay = document.querySelector('.loading-overlay');
-    this._resizeHandler = null; // 用于清理事件监听器
 
     // 安全检查：确保容器存在
     if (!this.originalContainer || !this.modifiedContainer || !this.mergeResultContainer) {
@@ -183,9 +146,46 @@ class DiffApp {
 
   // 清理资源方法
   destroy() {
-    if (this._resizeHandler) {
-      window.removeEventListener('resize', this._resizeHandler);
-      this._resizeHandler = null;
+    // 标记实例已销毁并作废任何进行中的异步初始化：
+    // 1) 等待中的 init 定时器直接清除，回调不再执行；
+    // 2) 即使回调已进入微任务队列，init 中的代号/销毁校验也会中止后续创建。
+    // 保证「初始化等待期间离开页面 / HMR 热更新」后旧实例不会再在同一容器上创建 Monaco。
+    this._destroyed = true;
+    this._initToken++;
+
+    // 取消所有延迟任务：初始化等待、差异重算/装饰刷新防抖、恢复/合并按钮、遮罩与菜单延时，
+    // 避免销毁后的回调继续 setValue / 创建编辑器 / 弹出提示
+    [
+      this._initWaitTimer,
+      this._recomputeTimer,
+      this._refreshDecorTimer,
+      this._resetTimer,
+      this._mergeTimer,
+      this._hideLoadingTimer,
+      this._menuBindTimer
+    ].forEach((timer) => {
+      if (timer) clearTimeout(timer);
+    });
+    this._initWaitTimer = null;
+    this._recomputeTimer = null;
+    this._refreshDecorTimer = null;
+    this._resetTimer = null;
+    this._mergeTimer = null;
+    this._hideLoadingTimer = null;
+    this._menuBindTimer = null;
+
+    // 解绑所有页面事件（按钮点击、window resize、document 点击等）：
+    // abort 会移除通过该 signal 注册的全部监听器，切页/HMR 后旧处理函数不再叠加触发
+    try {
+      this._abort.abort();
+    } catch (e) {
+      /* AbortController 不可用时忽略 */
+    }
+
+    // 关闭可能残留的行操作菜单
+    const existingMenu = document.querySelector('.line-action-menu');
+    if (existingMenu && existingMenu.parentNode) {
+      existingMenu.parentNode.removeChild(existingMenu);
     }
 
     if (this.originalEditor) {
@@ -207,24 +207,50 @@ class DiffApp {
       this.mergeResultCardEditor.dispose();
       this.mergeResultCardEditor = null;
     }
+
+    // 重置运行时状态。注意：销毁为终态（_destroyed 保持 true），
+    // 不在同一实例上重新初始化；HMR / 返回页面时由新实例接管容器。
+    this.initialized = false;
+    this._glyphMarginClickBound = false;
+    this._diffDecorations = [];
+    this.mergedPlan = [];
+    this.hunkBlocks = [];
+    this.hunkStates = new Map();
   }
 
   async init() {
+    // 每次初始化领取一个代号；destroy() 会使代号失效，
+    // 保证「等待期间离开页面 / HMR 热更新」后旧初始化流程中止，不再创建编辑器。
+    const token = ++this._initToken;
     try {
-      // Simulate network delay for loading effect
-      await new Promise(r => setTimeout(r, 800));
+      // 模拟资源加载等待；定时器保存在实例上，destroy() 会清除它，使等待可取消
+      await new Promise((resolve) => {
+        this._initWaitTimer = setTimeout(resolve, 800);
+      });
+      this._initWaitTimer = null;
+
+      // 等待期间实例已被销毁（页面离开 / 热更新）：直接中止，不得操作容器或创建编辑器
+      if (this._destroyed || token !== this._initToken) return;
 
       this.initEditor();
+
+      // 编辑器创建后若实例随即被销毁，也不再绑定事件 / 操作 DOM
+      if (this._destroyed || token !== this._initToken) return;
+
       this.bindEvents();
       this.hideLoading();
       Toast.success('编辑器资源加载完成');
     } catch (e) {
+      if (this._destroyed) return;
       console.error(e);
       Toast.error('初始化失败，请检查控制台');
     }
   }
 
   initEditor() {
+    // 防止重复初始化：已初始化或已销毁（离开页面 / HMR 热更新）的实例不得再创建编辑器
+    if (this.initialized || this._destroyed) return;
+
     // Clean up loading overlay text
     if (this.loadingOverlay) this.loadingOverlay.style.display = 'none';
 
@@ -260,14 +286,8 @@ class DiffApp {
       wordWrap: 'off'
     });
 
-    // 计算差异
-    this.diffResult = computeDiff(originalCode, modifiedCode);
-
-    // 默认合并栏展示更改后的代码（直接使用修改后的代码）
-    const initialMergedCode = modifiedCode;
-
     this.mergeResultEditor = monaco.editor.create(this.mergeResultContainer, {
-      value: initialMergedCode,
+      value: '',
       language: 'javascript',
       theme: 'vs',
       readOnly: false,
@@ -284,6 +304,8 @@ class DiffApp {
       renderLineHighlight: 'all'
     });
 
+    this.initialized = true;
+
     // 显示合并结果栏（默认显示）
     if (this.resultPane) {
       this.resultPane.style.display = 'flex';
@@ -292,181 +314,202 @@ class DiffApp {
       this.mergePaneTitle.style.display = 'flex';
     }
 
-    // 标记差异行并添加操作按钮
-    setTimeout(() => {
-      this.markDiffLines();
-    }, 100);
+    // 源码编辑器内容变化时，防抖重新计算差异并重建合并计划
+    const scheduleRecompute = () => {
+      clearTimeout(this._recomputeTimer);
+      this._recomputeTimer = setTimeout(() => {
+        this.recomputeDiff({ silent: true });
+      }, 400);
+    };
+    this.originalEditor.onDidChangeModelContent(scheduleRecompute);
+    this.modifiedEditor.onDidChangeModelContent(scheduleRecompute);
 
-    // 监听编辑器内容变化，更新差异标记
+    // 合并结果编辑器内容变化时刷新标记：
+    // - 若内容仍与合并计划一致（程序化渲染），直接按计划渲染装饰；
+    // - 若内容被手动修改，则按「原始 vs 当前结果」重新推导装饰，避免行号错位。
     this.mergeResultEditor.onDidChangeModelContent(() => {
-      // 延迟更新，避免频繁触发
-      clearTimeout(this._updateDiffTimer);
-      this._updateDiffTimer = setTimeout(() => {
-        this.markDiffLines();
+      clearTimeout(this._refreshDecorTimer);
+      this._refreshDecorTimer = setTimeout(() => {
+        this.refreshMergeDecorations();
       }, 300);
     });
+
+    // glyph margin 点击事件在编辑器创建后立即绑定（每个编辑器实例只绑一次）
+    this.bindGlyphMarginClick();
+
+    // 首次计算差异并渲染合并结果
+    this.recomputeDiff({ silent: true });
 
     // 同步滚动
     this.syncEditorScroll();
   }
 
-  // 简单的合并方法（用于兼容）
-  simpleMerge(original, modified) {
-    const diff = computeDiff(original, modified);
-    return this.buildMergedCode(diff);
-  }
-
-  // 构建合并后的代码
-  buildMergedCode(diffResult) {
-    const lines = [];
-    let resultLineIndex = 0;
-
-    diffResult.forEach((diff, index) => {
-      if (diff.type === 'unchanged') {
-        lines.push(diff.content);
-        this.lineChoices[resultLineIndex] = 'both';
-        resultLineIndex++;
-      } else if (diff.type === 'added') {
-        lines.push(diff.content);
-        this.lineChoices[resultLineIndex] = 'modified';
-        resultLineIndex++;
-      } else if (diff.type === 'deleted') {
-        // 删除的行默认不包含，但用户可以选择保留
-        // 这里先不包含，用户可以通过行操作添加
+  // 绑定 glyph margin 点击（重复调用安全）
+  bindGlyphMarginClick() {
+    if (!this.mergeResultEditor || this._glyphMarginClickBound) return;
+    this.mergeResultEditor.onMouseDown((e) => {
+      if (e.target.type === monaco.editor.MouseTargetType.GUTTER_GLYPH_MARGIN && e.target.position) {
+        this.handleLineAction(e.target.position.lineNumber);
       }
     });
-
-    return lines.join('\n');
+    this._glyphMarginClickBound = true;
   }
 
-  // 标记差异行并添加操作按钮
-  markDiffLines() {
-    if (!this.mergeResultEditor || !this.diffResult) return;
+  // 编辑器是否全部就绪
+  isReady() {
+    return !!(this.originalEditor && this.modifiedEditor && this.mergeResultEditor);
+  }
 
-    const decorations = [];
-    const model = this.mergeResultEditor.getModel();
-    if (!model) return;
-
-    let resultLineIndex = 0;
-
-    this.diffResult.forEach((diff, index) => {
-      if (diff.type === 'unchanged') {
-        resultLineIndex++;
-      } else if (diff.type === 'added') {
-        // 新增的行：绿色背景
-        if (resultLineIndex < model.getLineCount()) {
-          decorations.push({
-            range: new monaco.Range(resultLineIndex + 1, 1, resultLineIndex + 1, model.getLineLength(resultLineIndex + 1) + 1),
-            options: {
-              isWholeLine: true,
-              className: 'diff-line-added',
-              glyphMarginClassName: 'diff-glyph-added',
-              glyphMarginHoverMessage: { value: '新增的行 - 点击左侧按钮选择使用原始或修改版本' },
-              minimap: {
-                color: { id: 'minimap.diffLineAdded' },
-                position: 1
-              },
-              overviewRuler: {
-                color: { id: 'editorOverviewRuler.addedForeground' },
-                position: 1
-              }
-            }
-          });
-        }
-        resultLineIndex++;
-      } else if (diff.type === 'deleted') {
-        // 删除的行：检查是否在合并结果中
-        const mergedLines = this.mergeResultEditor.getValue().split('\n');
-        if (resultLineIndex < mergedLines.length && mergedLines[resultLineIndex] === diff.content) {
-          // 如果这行被保留了，标记为删除但保留
-          decorations.push({
-            range: new monaco.Range(resultLineIndex + 1, 1, resultLineIndex + 1, model.getLineLength(resultLineIndex + 1) + 1),
-            options: {
-              isWholeLine: true,
-              className: 'diff-line-deleted',
-              glyphMarginClassName: 'diff-glyph-deleted',
-              glyphMarginHoverMessage: { value: '删除的行 - 点击左侧按钮选择保留或删除' },
-              minimap: {
-                color: { id: 'minimap.diffLineDeleted' },
-                position: 1
-              },
-              overviewRuler: {
-                color: { id: 'editorOverviewRuler.deletedForeground' },
-                position: 1
-              }
-            }
-          });
-          resultLineIndex++;
-        }
-      }
-    });
-
-    // 应用装饰
-    this._diffDecorations = this.mergeResultEditor.deltaDecorations(this._diffDecorations || [], decorations);
-
-    // 添加 glyph margin 点击事件（只绑定一次）
-    if (!this._glyphMarginClickBound) {
-      this.mergeResultEditor.onMouseDown((e) => {
-        if (e.target.type === monaco.editor.MouseTargetType.GUTTER_GLYPH_MARGIN) {
-          const lineNumber = e.target.position.lineNumber;
-          this.handleLineAction(lineNumber);
-        }
-      });
-      this._glyphMarginClickBound = true;
+  // 安全读取编辑器内容
+  getEditorValue(editor) {
+    try {
+      return editor && typeof editor.getValue === 'function' ? (editor.getValue() ?? '') : '';
+    } catch (e) {
+      console.error('Failed to read editor value:', e);
+      return '';
     }
   }
 
-  // 处理行级别的操作
-  handleLineAction(lineNumber) {
-    if (!this.mergeResultEditor || !this.diffResult) return;
+  // 重新计算差异并重建合并计划
+  recomputeDiff(options = {}) {
+    const { silent = false } = options;
 
+    if (!this.isReady()) {
+      if (!silent) Toast.show('编辑器尚未准备好，请稍候', 'info');
+      return false;
+    }
+
+    const original = this.getEditorValue(this.originalEditor);
+    const modified = this.getEditorValue(this.modifiedEditor);
+
+    this.diffResult = computeDiff(original, modified);
+    this.hunkBlocks = groupHunks(this.diffResult);
+    this.hunkStates = new Map();
+    this.renderMergePlan();
+
+    if (!silent && !hasChanges(this.diffResult)) {
+      Toast.show('两段代码完全相同，没有差异', 'info');
+    }
+    return true;
+  }
+
+  // 根据差异块与用户选择构建合并计划，并同步到合并结果编辑器
+  renderMergePlan() {
+    if (!this.mergeResultEditor) return;
+
+    this.mergedPlan = buildMergedLines(this.hunkBlocks, this.hunkStates);
+    const text = planToText(this.mergedPlan);
+
+    const model = this.mergeResultEditor.getModel();
+    if (model && this.mergeResultEditor.getValue() !== text) {
+      this.mergeResultEditor.setValue(text);
+    }
+    this.renderDecorations();
+  }
+
+  // 依据合并计划 1:1 渲染行装饰（计划第 i 项对应编辑器第 i+1 行，行号不会错位）
+  renderDecorations() {
+    if (!this.mergeResultEditor) return;
     const model = this.mergeResultEditor.getModel();
     if (!model) return;
 
-    const lineContent = model.getLineContent(lineNumber);
-    const mergedLines = this.mergeResultEditor.getValue().split('\n');
+    const decorations = [];
+    const lineCount = model.getLineCount();
 
-    // 找到这一行对应的差异
-    let currentLineIndex = 0;
-    let targetDiff = null;
+    this.mergedPlan.forEach((line, index) => {
+      if (line.kind === 'unchanged') return;
+      const lineNumber = index + 1;
+      if (lineNumber > lineCount) return; // 内容为空或行数不足时安全跳过
 
-    for (const diff of this.diffResult) {
-      if (diff.type === 'unchanged') {
-        currentLineIndex++;
-        if (currentLineIndex === lineNumber) {
-          // 未变更的行，不需要操作
-          return;
+      const isAdded = line.kind === 'added';
+      decorations.push({
+        range: new monaco.Range(lineNumber, 1, lineNumber, model.getLineLength(lineNumber) + 1),
+        options: {
+          isWholeLine: true,
+          className: isAdded ? 'diff-line-added' : 'diff-line-deleted',
+          glyphMarginClassName: isAdded ? 'diff-glyph-added' : 'diff-glyph-deleted',
+          glyphMarginHoverMessage: {
+            value: isAdded
+              ? '新增/修改的行 - 点击左侧按钮选择使用原始或修改版本'
+              : '待删除的行 - 点击左侧按钮选择保留或删除'
+          },
+          minimap: {
+            color: { id: isAdded ? 'minimap.diffLineAdded' : 'minimap.diffLineDeleted' },
+            position: 1
+          },
+          overviewRuler: {
+            color: { id: isAdded ? 'editorOverviewRuler.addedForeground' : 'editorOverviewRuler.deletedForeground' },
+            position: 1
+          }
         }
-      } else if (diff.type === 'added') {
-        currentLineIndex++;
-        if (currentLineIndex === lineNumber) {
-          targetDiff = diff;
-          break;
-        }
-      } else if (diff.type === 'deleted') {
-        // 检查这行是否在合并结果中
-        if (currentLineIndex < mergedLines.length && mergedLines[currentLineIndex] === diff.content) {
-          currentLineIndex++;
-          if (currentLineIndex === lineNumber) {
-            targetDiff = diff;
-            break;
+      });
+    });
+
+    this._diffDecorations = this.mergeResultEditor.deltaDecorations(this._diffDecorations || [], decorations);
+  }
+
+  // 合并结果内容变化后的装饰刷新（兼容手动编辑）
+  refreshMergeDecorations() {
+    if (!this.isReady()) return;
+    try {
+      const planText = planToText(this.mergedPlan);
+      if (this.mergeResultEditor.getValue() === planText) {
+        // 内容仍与计划一致，直接按计划渲染
+        this.renderDecorations();
+        return;
+      }
+
+      // 手动编辑过：以「原始代码 vs 当前合并结果」重新推导。
+      // 结果中只可能包含新增行（绿色），被删除的行不在结果中，无法挂装饰。
+      const original = this.getEditorValue(this.originalEditor);
+      const result = this.getEditorValue(this.mergeResultEditor);
+      const diff = computeDiff(original, result);
+      const blocks = groupHunks(diff);
+      const plan = [];
+
+      for (const block of blocks) {
+        if (block.type === 'context') {
+          plan.push({ content: block.entry.content, kind: 'unchanged', hunkId: null });
+        } else {
+          for (const entry of block.adds) {
+            plan.push({ content: entry.content, kind: 'added', hunkId: block.id });
           }
         }
       }
-    }
 
-    if (!targetDiff) return;
+      this.diffResult = diff;
+      this.hunkBlocks = blocks;
+      this.hunkStates = new Map();
+      this.mergedPlan = plan;
+      this.renderDecorations();
+    } catch (e) {
+      console.error('Failed to refresh merge decorations:', e);
+    }
+  }
+
+  // 处理行级别的操作（glyph margin 点击）
+  handleLineAction(lineNumber) {
+    if (!this.mergeResultEditor) return;
+
+    // 合并计划与编辑器物理行 1:1 对应，直接按行号取计划项
+    const entry = this.mergedPlan[lineNumber - 1];
+    if (!entry || entry.kind === 'unchanged' || entry.hunkId === null) return;
+
+    const hunk = this.hunkBlocks.find((b) => b.type === 'hunk' && b.id === entry.hunkId);
+    if (!hunk) return;
 
     // 显示操作菜单
-    this.showLineActionMenu(lineNumber, targetDiff);
+    this.showLineActionMenu(lineNumber, entry, hunk);
   }
 
   // 显示行操作菜单
-  showLineActionMenu(lineNumber, diff) {
+  showLineActionMenu(lineNumber, entry, hunk) {
+    if (!this.mergeResultEditor) return;
+
     // 移除已存在的菜单
     const existingMenu = document.querySelector('.line-action-menu');
-    if (existingMenu) {
-      document.body.removeChild(existingMenu);
+    if (existingMenu && existingMenu.parentNode) {
+      existingMenu.parentNode.removeChild(existingMenu);
     }
 
     // 创建操作菜单
@@ -475,7 +518,7 @@ class DiffApp {
     menu.innerHTML = `
       <button class="line-action-btn accept-original" data-action="original">使用原始版本</button>
       <button class="line-action-btn accept-modified" data-action="modified">使用修改版本</button>
-      ${diff.type === 'deleted' ? '<button class="line-action-btn remove-line" data-action="remove">删除此行</button>' : ''}
+      ${entry.kind === 'deleted' ? '<button class="line-action-btn remove-line" data-action="remove">删除此行</button>' : ''}
     `;
 
     // 获取行位置
@@ -483,6 +526,7 @@ class DiffApp {
     if (!position) return;
 
     const editorDom = this.mergeResultEditor.getDomNode();
+    if (!editorDom) return;
     const editorRect = editorDom.getBoundingClientRect();
     const lineHeight = this.mergeResultEditor.getOption(monaco.editor.EditorOption.lineHeight);
 
@@ -498,79 +542,51 @@ class DiffApp {
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
         const action = btn.dataset.action;
-        this.applyLineAction(lineNumber, diff, action);
-        document.body.removeChild(menu);
+        this.applyLineAction(hunk, action);
+        if (menu.parentNode) {
+          menu.parentNode.removeChild(menu);
+        }
       });
     });
 
     // 点击外部关闭菜单
     const closeMenu = (e) => {
       if (!menu.contains(e.target)) {
-        if (document.body.contains(menu)) {
-          document.body.removeChild(menu);
+        if (menu.parentNode) {
+          menu.parentNode.removeChild(menu);
         }
         document.removeEventListener('click', closeMenu);
       }
     };
-    setTimeout(() => {
-      document.addEventListener('click', closeMenu);
+    if (this._menuBindTimer) clearTimeout(this._menuBindTimer);
+    this._menuBindTimer = setTimeout(() => {
+      this._menuBindTimer = null;
+      document.addEventListener('click', closeMenu, { signal: this._abort.signal });
     }, 100);
   }
 
-  // 应用行操作
-  applyLineAction(lineNumber, diff, action) {
-    if (!this.mergeResultEditor) return;
+  // 应用行操作：切换整个差异块的选择，然后按计划重建合并结果
+  applyLineAction(hunk, action) {
+    if (!this.mergeResultEditor || !hunk) return;
 
-    const model = this.mergeResultEditor.getModel();
-    if (!model) return;
-
-    const mergedLines = this.mergeResultEditor.getValue().split('\n');
+    if (!this.hunkStates) this.hunkStates = new Map();
 
     if (action === 'original') {
-      // 使用原始版本
-      if (diff.type === 'added') {
-        // 如果是新增的行，需要找到对应的原始行
-        const originalLines = this.originalEditor.getValue().split('\n');
-        // 查找原始代码中对应的行
-        let origLineIndex = 0;
-        for (const d of this.diffResult) {
-          if (d === diff) break;
-          if (d.type === 'unchanged' || d.type === 'deleted') origLineIndex++;
-        }
-        if (origLineIndex < originalLines.length) {
-          mergedLines[lineNumber - 1] = originalLines[origLineIndex];
-          this.lineChoices[lineNumber - 1] = 'original';
-        }
-      } else if (diff.type === 'deleted') {
-        // 删除的行，保留原始版本
-        mergedLines[lineNumber - 1] = diff.content;
-        this.lineChoices[lineNumber - 1] = 'original';
-      }
-    } else if (action === 'modified') {
-      // 使用修改版本
-      if (diff.type === 'added' && diff.modifiedLine !== null) {
-        const modifiedLines = this.modifiedEditor.getValue().split('\n');
-        if (diff.modifiedLine < modifiedLines.length) {
-          mergedLines[lineNumber - 1] = modifiedLines[diff.modifiedLine];
-          this.lineChoices[lineNumber - 1] = 'modified';
-        }
-      }
-    } else if (action === 'remove') {
-      // 删除此行
-      mergedLines.splice(lineNumber - 1, 1);
-      delete this.lineChoices[lineNumber - 1];
+      // 使用原始版本：修改块切换为原始行（纯新增块的原始行为空，即移除新增行）
+      this.hunkStates.set(hunk.id, 'original');
+    } else {
+      // 使用修改版本 / 删除此行：切换为修改行（纯删除块的修改行为空，即接受删除）
+      this.hunkStates.set(hunk.id, 'modified');
     }
 
-    // 更新编辑器内容
-    const newContent = mergedLines.join('\n');
-    this.mergeResultEditor.setValue(newContent);
+    this.renderMergePlan();
 
-    // 重新标记差异
-    setTimeout(() => {
-      this.markDiffLines();
-    }, 100);
-
-    Toast.success(`已${action === 'original' ? '使用原始版本' : action === 'modified' ? '使用修改版本' : '删除此行'}`);
+    const message = action === 'original'
+      ? '已使用原始版本'
+      : action === 'remove'
+        ? '已删除此行'
+        : '已使用修改版本';
+    Toast.success(message);
   }
 
   // 同步两个编辑器的滚动
@@ -601,6 +617,8 @@ class DiffApp {
   }
 
   bindEvents() {
+    // 已销毁实例不再绑定事件
+    if (this._destroyed) return;
     // 安全检查：确保编辑器已初始化
     if (!this.originalEditor || !this.modifiedEditor) {
       console.error('Editors not initialized');
@@ -631,7 +649,7 @@ class DiffApp {
           console.error('Error updating word wrap:', error);
           Toast.error('更新自动换行设置失败');
         }
-      });
+      }, { signal: this._abort.signal });
     }
 
     // 3. Header Navigation Items
@@ -642,7 +660,7 @@ class DiffApp {
         if (!item.classList.contains('active')) {
           Toast.show('功能正在开发中', 'info');
         }
-      });
+      }, { signal: this._abort.signal });
     });
 
 
@@ -651,7 +669,7 @@ class DiffApp {
     if (userActions) {
       userActions.addEventListener('click', () => {
         Toast.show('功能正在开发中', 'info');
-      });
+      }, { signal: this._abort.signal });
     }
 
     // 8. Reset Button
@@ -660,8 +678,8 @@ class DiffApp {
       console.warn('Reset button not found');
     } else {
     resetBtn.addEventListener('click', () => {
-        if (!this.originalEditor || !this.modifiedEditor) {
-          Toast.error('编辑器未初始化');
+        if (!this.isReady()) {
+          Toast.show('编辑器尚未准备好，请稍候', 'info');
           return;
         }
 
@@ -677,23 +695,15 @@ class DiffApp {
         resetBtn.appendChild(spinner);
         resetBtn.appendChild(document.createTextNode(' 恢复中...'));
 
-        const resetTimer = setTimeout(() => {
+        if (this._resetTimer) clearTimeout(this._resetTimer);
+        this._resetTimer = setTimeout(() => {
+          this._resetTimer = null;
           try {
-            // 重置代码到初始状态
+            // 重置代码到初始状态（内容监听会防抖重算，这里显式重算保证立即生效）
             this.originalEditor.setValue(originalCode);
             this.modifiedEditor.setValue(modifiedCode);
-            // 重新计算差异
-            this.diffResult = computeDiff(originalCode, modifiedCode);
-            this.lineChoices = {};
-            // 默认合并栏展示更改后的代码
-            const initialMergedCode = modifiedCode;
-            if (this.mergeResultEditor) {
-              this.mergeResultEditor.setValue(initialMergedCode);
-              // 重新标记差异行
-      setTimeout(() => {
-                this.markDiffLines();
-              }, 100);
-            }
+            // 重新计算差异并重建合并计划
+            this.recomputeDiff({ silent: true });
 
             // 关闭单独的合并结果卡片页面
             this.hideMergeResultCard();
@@ -708,13 +718,10 @@ class DiffApp {
             Toast.error('重置代码失败');
             resetBtn.disabled = false;
         resetBtn.classList.remove('loading');
-            resetBtn.innerHTML = originalHTML;
+        resetBtn.innerHTML = originalHTML;
           }
       }, 500);
-
-        // 保存定时器引用
-        resetBtn._resetTimer = resetTimer;
-    });
+    }, { signal: this._abort.signal });
     }
 
     // 9. Merge Button (Simulation)
@@ -723,8 +730,8 @@ class DiffApp {
       console.warn('Merge button not found');
     } else {
     mergeBtn.addEventListener('click', () => {
-        if (!this.originalEditor || !this.modifiedEditor) {
-          Toast.error('编辑器未初始化');
+        if (!this.isReady()) {
+          Toast.show('编辑器尚未准备好，请稍候', 'info');
           return;
         }
 
@@ -740,11 +747,13 @@ class DiffApp {
         mergeBtn.appendChild(spinner);
         mergeBtn.appendChild(document.createTextNode(' 合并中...'));
 
-        // Simulate merge operation
-        const mergeTimer = setTimeout(() => {
+        if (this._mergeTimer) clearTimeout(this._mergeTimer);
+        this._mergeTimer = setTimeout(() => {
+          this._mergeTimer = null;
           try {
-            // 获取合并结果编辑器中的代码
-            const mergedCode = this.mergeResultEditor ? this.mergeResultEditor.getValue() : this.modifiedEditor.getValue();
+            // 获取合并结果编辑器中的代码。
+            // 注意：空字符串是合法的合并结果（用户手动清空），不得用 || 兜底为变更代码
+            const mergedCode = this.getEditorValue(this.mergeResultEditor);
             console.log('Merged Content:', mergedCode);
 
             // 显示单独的合并结果卡片页面
@@ -754,7 +763,11 @@ class DiffApp {
             mergeBtn.disabled = false;
             mergeBtn.classList.remove('loading');
             mergeBtn.innerHTML = originalHTML;
-            Toast.success('合并成功');
+            if (!hasChanges(this.diffResult)) {
+              Toast.show('两段代码没有差异，已展示当前内容', 'info');
+            } else {
+              Toast.success('合并成功');
+            }
           } catch (error) {
             console.error('Error merging code:', error);
             Toast.error('合并失败');
@@ -763,10 +776,7 @@ class DiffApp {
             mergeBtn.innerHTML = originalHTML;
           }
         }, 800);
-
-        // 保存定时器引用
-        mergeBtn._mergeTimer = mergeTimer;
-      });
+      }, { signal: this._abort.signal });
     }
 
     // 10. Window Resize (handled by automaticLayout: true, but good practice to ensure)
@@ -787,12 +797,7 @@ class DiffApp {
       }, 150);
     };
 
-    window.addEventListener('resize', handleResize);
-
-    // 保存清理函数以便后续使用
-    this._resizeHandler = handleResize;
-
-    // 11. 关闭合并结果按钮（已移除，合并结果集成到三栏布局中）
+    window.addEventListener('resize', handleResize, { signal: this._abort.signal });
 
     // 12. 合并操作按钮
     const acceptCurrentBtn = document.getElementById('accept-current-btn');
@@ -802,55 +807,78 @@ class DiffApp {
     if (acceptCurrentBtn) {
       acceptCurrentBtn.addEventListener('click', () => {
         this.acceptCurrentChanges();
-      });
+      }, { signal: this._abort.signal });
     }
 
     if (acceptIncomingBtn) {
       acceptIncomingBtn.addEventListener('click', () => {
         this.acceptIncomingChanges();
-      });
+      }, { signal: this._abort.signal });
     }
 
     if (acceptBothBtn) {
       acceptBothBtn.addEventListener('click', () => {
         this.acceptBothChanges();
-      });
+      }, { signal: this._abort.signal });
+    }
+
+    // 13. 关闭合并结果卡片按钮。
+    // 绑定收编到实例事件中：destroy/HMR 时随 signal 自动解绑，
+    // 避免旧模块的监听器残留在按钮上叠加触发已销毁实例
+    const closeCardBtn = document.getElementById('close-merge-result-card');
+    if (closeCardBtn) {
+      closeCardBtn.addEventListener('click', () => {
+        this.hideMergeResultCard();
+      }, { signal: this._abort.signal });
     }
   }
 
-  // 接受当前更改（使用原始代码）
+  // 基于当前两侧代码重建差异块，并将所有差异块设置为同一选择
+  resolveAllHunks(state, successMessage) {
+    if (!this.isReady()) {
+      Toast.show('编辑器尚未准备好，请稍候', 'info');
+      return;
+    }
+
+    const original = this.getEditorValue(this.originalEditor);
+    const modified = this.getEditorValue(this.modifiedEditor);
+    this.diffResult = computeDiff(original, modified);
+    this.hunkBlocks = groupHunks(this.diffResult);
+
+    this.hunkStates = new Map();
+    for (const block of this.hunkBlocks) {
+      if (block.type === 'hunk') {
+        this.hunkStates.set(block.id, state);
+      }
+    }
+
+    this.renderMergePlan();
+    Toast.success(successMessage);
+  }
+
+  // 接受当前更改（所有差异块使用原始版本，结果与原始代码一致）
   acceptCurrentChanges() {
-    if (!this.originalEditor || !this.mergeResultEditor) return;
-
-    const currentCode = this.originalEditor.getValue();
-    this.mergeResultEditor.setValue(currentCode);
-    Toast.success('已接受当前更改');
+    this.resolveAllHunks('original', '已接受当前更改');
   }
 
-  // 接受传入更改（使用修改后的代码）
+  // 接受传入更改（所有差异块使用修改版本，结果与修改后代码一致）
   acceptIncomingChanges() {
-    if (!this.modifiedEditor || !this.mergeResultEditor) return;
-
-    const incomingCode = this.modifiedEditor.getValue();
-    this.mergeResultEditor.setValue(incomingCode);
-    Toast.success('已接受传入更改');
+    this.resolveAllHunks('modified', '已接受传入更改');
   }
 
-  // 接受两者（智能合并两个版本）
+  // 接受两者（保留两个版本，用注释分隔，供手动调整）
   acceptBothChanges() {
-    if (!this.originalEditor || !this.modifiedEditor || !this.mergeResultEditor) return;
+    if (!this.isReady()) {
+      Toast.show('编辑器尚未准备好，请稍候', 'info');
+      return;
+    }
 
-    const currentCode = this.originalEditor.getValue();
-    const incomingCode = this.modifiedEditor.getValue();
+    const currentCode = this.getEditorValue(this.originalEditor);
+    const incomingCode = this.getEditorValue(this.modifiedEditor);
 
-    // 智能合并策略：尝试识别差异并合并
-    const currentLines = currentCode.split('\n');
-    const incomingLines = incomingCode.split('\n');
-
-    // 简单的合并：保留两个版本，用注释分隔
-    // 在实际应用中，这里可以使用更复杂的 diff 算法
     const mergedCode = `// ========== 当前版本 (Current) ==========\n${currentCode}\n\n// ========== 传入版本 (Incoming) ==========\n${incomingCode}\n\n// ========== 请手动选择需要的代码 ==========`;
     this.mergeResultEditor.setValue(mergedCode);
+    // 内容变化监听会自动按「原始 vs 当前结果」刷新差异标记
 
     // 聚焦到编辑器
     this.mergeResultEditor.focus();
@@ -860,8 +888,10 @@ class DiffApp {
   hideLoading() {
     if (this.loadingOverlay) {
       this.loadingOverlay.style.opacity = '0';
-      setTimeout(() => {
-        this.loadingOverlay.remove();
+      if (this._hideLoadingTimer) clearTimeout(this._hideLoadingTimer);
+      this._hideLoadingTimer = setTimeout(() => {
+        this._hideLoadingTimer = null;
+        if (this.loadingOverlay) this.loadingOverlay.remove();
       }, 500);
     }
   }
@@ -872,37 +902,12 @@ class DiffApp {
       return;
     }
 
-    // 创建或更新合并结果编辑器 - 可编辑模式
+    // 编辑器统一在 initEditor 中创建，这里只更新内容，避免重复初始化
     if (!this.mergeResultEditor) {
-      this.mergeResultEditor = monaco.editor.create(this.mergeResultContainer, {
-        value: mergedCode,
-        language: 'javascript',
-        theme: 'vs',
-        readOnly: false, // 可编辑，类似 VS Code
-        automaticLayout: true,
-        minimap: { enabled: false },
-        scrollBeyondLastLine: false,
-        fontFamily: 'Menlo, Monaco, "Courier New", monospace',
-        fontSize: 14,
-        lineHeight: 24,
-        padding: { top: 16, bottom: 16 },
-        wordWrap: 'off'
-      });
-
-      // 同步合并结果编辑器的滚动
-      this.mergeResultEditor.onDidScrollChange((e) => {
-        if (this.originalEditor) {
-          this.originalEditor.setScrollTop(e.scrollTop);
-          this.originalEditor.setScrollLeft(e.scrollLeft);
-        }
-        if (this.modifiedEditor) {
-          this.modifiedEditor.setScrollTop(e.scrollTop);
-          this.modifiedEditor.setScrollLeft(e.scrollLeft);
-        }
-      });
-    } else {
-      this.mergeResultEditor.setValue(mergedCode);
+      console.warn('Merge result editor not initialized yet');
+      return;
     }
+    this.mergeResultEditor.setValue(mergedCode ?? '');
 
     // 显示中间栏（合并结果）
     this.resultPane.style.display = 'flex';
@@ -934,6 +939,8 @@ class DiffApp {
 
   // 显示单独的合并结果卡片页面（隐藏 editor-card）
   showMergeResultCard(mergedCode) {
+    // 已销毁实例（切页/HMR 后延迟回调触发）不得再创建卡片编辑器
+    if (this._destroyed) return;
     if (!this.mergeResultCard || !this.mergeResultCardContainer) {
       console.warn('Merge result card elements not found');
       return;
@@ -1014,15 +1021,15 @@ class DiffApp {
   }
 }
 
-// Start App
-const app = new DiffApp();
+// Start App（导出供测试与 HMR 清理引用）
+export const app = new DiffApp();
 
-// 绑定关闭合并结果卡片按钮
-document.addEventListener('DOMContentLoaded', () => {
-  const closeBtn = document.getElementById('close-merge-result-card');
-  if (closeBtn) {
-    closeBtn.addEventListener('click', () => {
-      app.hideMergeResultCard();
-    });
-  }
-});
+// Vite HMR：模块热替换时先销毁旧实例，取消延迟任务并解绑全部页面事件，
+// 避免旧监听器叠加触发、在同一容器上重复创建编辑器
+if (import.meta && import.meta.hot) {
+  import.meta.hot.dispose(() => {
+    if (app && typeof app.destroy === 'function') {
+      app.destroy();
+    }
+  });
+}
