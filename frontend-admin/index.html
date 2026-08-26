@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Code Diff Master</title>
+    <!-- 引入自定义样式 -->
+    <link rel="stylesheet" href="./src/style.css" />
+  </head>
+  <body>
+    <!-- 顶部导航 - 全屏宽度 -->
+    <header class="app-header">
+      <div class="header-content">
+        <div class="brand">
+          <span class="brand-icon">⚡️</span>
+          <div class="brand-text">
+            <h1>Code Diff Master</h1>
+            <span class="brand-subtitle">专业的代码对比与合并工具</span>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <div class="app-container">
+      <!-- 主要内容区 -->
+      <main class="main-content">
+        <!-- 工具栏卡片 -->
+        <section class="toolbar-card">
+          <div class="toolbar-left">
+            <h2 class="section-title">对比设置</h2>
+            <div class="control-group">
+
+              <label class="checkbox-label">
+                <input type="checkbox" id="word-wrap-check" />
+                <span>自动换行</span>
+              </label>
+            </div>
+          </div>
+          <div class="toolbar-right">
+             <button id="reset-btn" class="btn btn-secondary">
+               <span class="btn-icon">🔄</span> 重置
+             </button>
+             <button id="merge-btn" class="btn btn-primary">
+               <span class="btn-icon">✨</span> 确认合并
+             </button>
+          </div>
+        </section>
+
+        <!-- 编辑器容器卡片 - 三栏布局 -->
+        <section class="editor-card">
+          <div class="editor-header">
+            <div class="pane-title">
+              <span class="dot original"></span> 原始代码 (Original)
+            </div>
+            <div class="pane-title merge-pane-title" id="merge-pane-title">
+              <span class="dot result"></span> 合并结果 (Result)
+              <span class="merge-hint">可编辑</span>
+            </div>
+            <div class="pane-title">
+              <span class="dot modified"></span> 变更代码 (Modified)
+            </div>
+          </div>
+          <!-- 三栏编辑器容器 -->
+          <div class="three-way-editor-container">
+            <!-- 左栏：原始代码 -->
+            <div class="editor-pane original-pane">
+              <div id="original-editor-container" class="editor-pane-container"></div>
+            </div>
+            <!-- 中栏：合并结果 -->
+            <div class="editor-pane result-pane" id="result-pane">
+              <div class="result-pane-header">
+                <div class="merge-actions">
+                  <button id="accept-current-btn" class="btn-accept btn-accept-current" title="接受当前更改">
+                    <span class="accept-icon">✓</span> 接受当前
+                  </button>
+                  <button id="accept-incoming-btn" class="btn-accept btn-accept-incoming" title="接受传入更改">
+                    <span class="accept-icon">✓</span> 接受传入
+                  </button>
+                  <button id="accept-both-btn" class="btn-accept btn-accept-both" title="接受两者">
+                    <span class="accept-icon">⇄</span> 接受两者
+                  </button>
+                </div>
+              </div>
+              <div id="merge-result-container" class="editor-pane-container"></div>
+            </div>
+            <!-- 右栏：变更代码 -->
+            <div class="editor-pane modified-pane">
+              <div id="modified-editor-container" class="editor-pane-container"></div>
+            </div>
+          </div>
+          <div class="loading-overlay">
+            <div class="spinner"></div>
+            <p>正在加载编辑器资源...</p>
+          </div>
+        </section>
+
+        <!-- 合并结果卡片页面 -->
+        <section class="merge-result-card" id="merge-result-card" style="display: none;">
+          <div class="merge-result-card-header">
+            <h2 class="merge-result-title">
+              <span class="merge-result-icon">✨</span>
+              合并结果
+            </h2>
+            <button id="close-merge-result-card" class="close-btn" title="关闭">
+              ✕
+            </button>
+          </div>
+          <div class="merge-result-card-content">
+            <div id="merge-result-card-container" class="merge-result-card-editor"></div>
+          </div>
+        </section>
+      </main>
+
+
+      <!-- Toast 容器 -->
+      <div id="toast-container" class="toast-container"></div>
+    </div>
+
+    <!-- 脚本入口 -->
+    <script type="module" src="./src/main.js"></script>
+  </body>
+</html>
